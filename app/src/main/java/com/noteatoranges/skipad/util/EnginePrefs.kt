@@ -24,6 +24,9 @@ object EnginePrefs {
     private const val KEY_OFF_SINCE = "builtin_off_since"
     private const val KEY_OFF_SCANNED = "builtin_off_scanned"
 
+    /** 指定「下次开屏自动抓一张」的包名集合（一次性，抓完即清） */
+    private const val KEY_PENDING_CAPTURE = "pending_capture"
+
     /**
      * 内存缓存。null = 还没读过。
      *
@@ -101,5 +104,44 @@ object EnginePrefs {
         val prefs = context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
         if (prefs.getLong(KEY_OFF_SINCE, 0L) > 0L) return
         prefs.edit { putLong(KEY_OFF_SINCE, System.currentTimeMillis()) }
+    }
+
+    // ———————— 指定 App「下次开屏自动抓一张」 ————————
+
+    private fun pendingSet(context: Context): MutableSet<String> =
+        context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+            .getStringSet(KEY_PENDING_CAPTURE, emptySet())!!
+            .toMutableSet()
+
+    /** 是否已经指定了这个 App（只读，热路径用） */
+    fun hasPendingCapture(context: Context, pkg: String): Boolean =
+        pendingSet(context).contains(pkg)
+
+    /** 指定「下次打开这个 App 时，开屏页自动抓一张快照」 */
+    fun armCapture(context: Context, pkg: String) {
+        val s = pendingSet(context)
+        s.add(pkg)
+        context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+            .edit { putStringSet(KEY_PENDING_CAPTURE, s) }
+    }
+
+    fun disarmCapture(context: Context, pkg: String) {
+        val s = pendingSet(context)
+        if (s.remove(pkg)) {
+            context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+                .edit { putStringSet(KEY_PENDING_CAPTURE, s) }
+        }
+    }
+
+    /**
+     * 一次性消费：返回 true 表示这次该抓，并且顺手把标记清掉。
+     * 用「消费」而不是「查询 + 清除」两步，避免两次冷启动同时判断时重复抓取。
+     */
+    fun takePendingCapture(context: Context, pkg: String): Boolean {
+        val s = pendingSet(context)
+        if (!s.remove(pkg)) return false
+        context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+            .edit { putStringSet(KEY_PENDING_CAPTURE, s) }
+        return true
     }
 }

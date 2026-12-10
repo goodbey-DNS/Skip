@@ -8,6 +8,7 @@ import android.app.job.JobScheduler
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.provider.Settings
 import androidx.core.app.NotificationCompat
@@ -28,7 +29,9 @@ import androidx.core.content.edit
  * - 提醒模式（默认，零额外授权）：掉线时发本地通知引导去设置页开启。
  *
  * 触发源全部收敛到 [checkAndRecover]：开机/升级广播、15 分钟周期 Job、UI「立即自检」。
- * 已知边界：用户在系统设置里主动关闭后，周期任务也会把它重新开启（授权静默即视为接受）；
+ * 用户在系统设置里**主动关闭**后不再复活：服务侧在 onUnbind 里确认「设置里已经没有本服务」
+ * 就记下一条标记，周期任务看到它只交代一句、不写回设置（见 [markManualOff]）；
+ * 用户自己重新打开时标记自动清除，之后的崩溃仍照常自动复活。
  * 被一键强停后 App 处于 stopped 态，一切调度失效——打开一次 App 即恢复保活。
  */
 object KeepAlive {
@@ -57,6 +60,7 @@ object KeepAlive {
     private const val PREF_KA = "keepalive"
     private const val KEY_RESURRECT_TS = "resurrect_ts"
     private const val KEY_LAST_CONN = "last_conn_at"
+    private const val KEY_MANUAL_OFF = "manual_off_at"
 
     /**
      * 记下「服务最后一次真的连上」的时间。
@@ -71,6 +75,29 @@ object KeepAlive {
 
     fun lastConnectedAt(context: Context): Long =
         context.getSharedPreferences(PREF_KA, Context.MODE_PRIVATE).getLong(KEY_LAST_CONN, 0L)
+
+    /**
+     * 「用户手动关闭」标记。
+     *
+     * 用户在系统设置里关掉无障碍后，系统会摘掉服务并回调 onUnbind；服务侧延迟 1.5 秒再读一次设置，
+     * 确认里面已经没有本服务，就记下这个时间。周期任务看到它就不再写回设置——
+     * 以前是「授权静默即视为接受」，用户关掉 15 分钟内又被自己开了回来，等于在和用户对着干。
+     *
+     * 清除时机：服务重新连上（用户自己打开了），或设置里又有本服务。之后若再崩溃，
+     * 自动复活照常生效。
+     */
+    fun manualOffAt(context: Context): Long = prefs(context).getLong(KEY_MANUAL_OFF, 0L)
+
+    fun markManualOff(context: Context) {
+        prefs(context).edit { putLong(KEY_MANUAL_OFF, System.currentTimeMillis()) }
+    }
+
+    fun clearManualOff(context: Context) {
+        if (manualOffAt(context) != 0L) prefs(context).edit { remove(KEY_MANUAL_OFF) }
+    }
+
+    private fun prefs(context: Context): SharedPreferences =
+        context.getSharedPreferences(PREF_KA, Context.MODE_PRIVATE)
 
     @Volatile
     private var lastResurrectAt = 0L
@@ -133,7 +160,20 @@ object KeepAlive {
      * @return 结果描述，供 UI Toast 与保活日志使用
      */
     fun checkAndRecover(context: Context): String {
-        if (isRunningNow(context)) return context.getString(R.string.ka_result_running)
+        if (isRunningNow(context)) {
+            // 又连上了（多半是用户自己重新打开）：清掉「手动关闭」标记，
+            // 之后的崩溃 / 被系统摘掉仍然可以自动复活
+            clearManualOff(context)
+            return context.getString(R.string.ka_result_running)
+        }
+        // 用户手动关闭优先于一切恢复策略：这是明确意愿，不再把它写回设置。
+        // 必须同时满足「设置里确实没有本服务」——否则用户重新打开却没绑上时，
+        // 会被误判成手动关闭，永久修不回来。
+        if (manualOffAt(context) > 0 && !isEnabledInSettings(context)) {
+            return context.getString(R.string.ka_result_manual_off)
+        }
+        // 标记在但设置里已开着：用户重新开了（或系统恢复），按普通掉线处理
+        clearManualOff(context)
         val now = android.os.SystemClock.elapsedRealtime()
         if (now - lastResurrectAt < RESURRECT_COOLDOWN_MS) {
             return context.getString(R.string.ka_result_cooldown)

@@ -1,5 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 备份 zip 放在 getExternalFilesDir(null)/backup/ 下，只暴露这一个目录 -->
+<!--
+  FileProvider 可见目录。只列这两个业务真的会用到的路径，别加 "." —— 那是把整个 filesDir 交出去。
+
+  - backup/：备份 zip，落在 getExternalFilesDir(null) 或 filesDir 下（取决于外部存储可用性），
+    两个根都声明，内部与外部各一份；
+  - engine-export/：引擎诊断日志（MaintenanceActivity.exportEngineLog 写在这里）。
+    0.17.86 及以前漏了这条，导出后 FileProvider.getUriForFile 抛
+    "Failed to find configured root"，用户只看到「分享失败」。
+-->
 <paths>
     <external-files-path
         name="backup"
@@ -7,4 +15,7 @@
     <files-path
         name="internal_backup"
         path="backup/" />
+    <files-path
+        name="engine_export"
+        path="engine-export/" />
 </paths>

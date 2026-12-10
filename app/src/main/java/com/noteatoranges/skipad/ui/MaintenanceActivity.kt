@@ -276,6 +276,11 @@ class MaintenanceActivity : AppCompatActivity() {
             val send = Intent(Intent.ACTION_SEND).apply {
                 type = mime
                 putExtra(Intent.EXTRA_STREAM, uri)
+                // 光有 EXTRA_STREAM + FLAG_GRANT_READ_URI_PERMISSION 不够：
+                // Android 11+ 的分享面板会在独立进程里读文件做预览，只有通过 clipData
+                // 声明的 URI 才会被系统一起授权过去。0.17.87 真机日志里的
+                // "Permission Denial: opening provider ... FileProvider" 就是它。
+                clipData = android.content.ClipData.newRawUri(file.name, uri)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
             startActivity(Intent.createChooser(send, if (mime == "application/zip") "保存或发送备份" else "发送诊断日志"))

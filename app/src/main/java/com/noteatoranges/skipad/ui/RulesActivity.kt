@@ -91,6 +91,10 @@ class RulesActivity : AppCompatActivity() {
                 CaptureBubble.onClick = { bubbleClicked() }
             }
         }
+
+        findViewById<android.widget.Button>(R.id.auto_capture_pick).setOnClickListener {
+            pickAppForAutoCapture()
+        }
     }
 
     private fun bubbleClicked() {
@@ -162,8 +166,16 @@ class RulesActivity : AppCompatActivity() {
                 setTextColor(getColor(R.color.status_off))
                 setPadding(dp(10), dp(4), 0, dp(4))
                 setOnClickListener {
-                    KeywordStore.remove(this@RulesActivity, k.id)
-                    renderKeywords()
+                    // 与规则、快照的删除保持一致：词表点错一下就没了，之前是直接删
+                    val name = if (k.isGlobal) "所有应用" else k.appLabel.ifEmpty { k.app }
+                    AlertDialog.Builder(this@RulesActivity)
+                        .setMessage("删除「$name」的这份词表？")
+                        .setNegativeButton(R.string.action_cancel, null)
+                        .setPositiveButton(R.string.action_delete) { _, _ ->
+                            KeywordStore.remove(this@RulesActivity, k.id)
+                            renderKeywords()
+                        }
+                        .show()
                 }
             })
             kwContainer.addView(row)
@@ -171,8 +183,7 @@ class RulesActivity : AppCompatActivity() {
     }
 
     /** 第一步：选作用对象（所有应用 + 已安装的可启动应用），避免叫用户手打包名 */
-    private fun showPickAppForKeyword() {
-        val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+    private fun showPickAppForKeyword() {        val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
         val apps = LinkedHashMap<String, String>()
         apps[KeywordRule.GLOBAL_APP] = "所有应用"
         runCatching {
@@ -193,6 +204,46 @@ class RulesActivity : AppCompatActivity() {
             .show()
     }
 
+    /**
+     * 指定「下次开屏自动抓一张」的 App。
+     *
+     * 起因是 0.17.87 真机测试的结论：开屏只有 3~5 秒，「下拉通知栏 → 更多通知 → 抓取」
+     * 三步在真机上根本来不及。所以把抓取时机前移到**开屏窗口打开的那一刻**：
+     * 用户只需要事先指定 App，之后正常打开它就行，不用掐时间。
+     */
+    private fun pickAppForAutoCapture() {
+        val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val apps = LinkedHashMap<String, String>()
+        runCatching {
+            packageManager.queryIntentActivities(intent, 0)
+                .mapNotNull { it.activityInfo?.applicationInfo?.packageName }
+                .distinct()
+                .filter { it != packageName }
+                .map { it to AppLabels.get(this, it).label }
+                .sortedBy { it.second }
+                .forEach { (pkg, label) -> apps.putIfAbsent(pkg, label) }
+        }
+        val pkgs = apps.keys.toList()
+        if (pkgs.isEmpty()) {
+            Toast.makeText(this, "没找到可启动的应用", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val labels = pkgs.map { apps[it] ?: it }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle(R.string.auto_capture_pick)
+            .setItems(labels) { _, which ->
+                val pkg = pkgs[which]
+                EnginePrefs.armCapture(this, pkg)
+                Toast.makeText(
+                    this,
+                    getString(R.string.auto_capture_armed, apps[pkg] ?: pkg),
+                    Toast.LENGTH_LONG,
+                ).show()
+            }
+            .setNegativeButton(R.string.action_cancel, null)
+            .show()
+    }
+
     /** 第二步：填词。命中词提高识别，排除词防误点 */
     private fun showKeywordWords(pkg: String, label: String) {
         val box = LinearLayout(this).apply {
@@ -209,10 +260,14 @@ class RulesActivity : AppCompatActivity() {
         }
         box.addView(hit)
         box.addView(ex)
+        // 同一应用已有词表时是合并，不是覆盖——这句必须写在保存前，
+        // 否则用户会以为是新的一份，实际旧词还在里面
+        val existed = KeywordStore.all(this).any { it.app == pkg }
         AlertDialog.Builder(this)
             .setTitle(label)
             .setMessage(
                 "逗号分隔，单条 ≤${KeywordRule.MAX_LEN} 字，每类 ≤${KeywordRule.MAX_WORDS} 条。" +
+                    (if (existed) "这个应用已经有词表，保存时会把新词合并进去（旧词不丢）。" else "") +
                     "只在开屏窗口内参与；命中词仍要求控件像按钮，排除词命中就整屏放弃。",
             )
             .setView(box)
@@ -235,7 +290,11 @@ class RulesActivity : AppCompatActivity() {
                         createdAt = System.currentTimeMillis(),
                     ),
                 )
-                Toast.makeText(this, "已保存，下次开屏生效", Toast.LENGTH_SHORT).show()
+                Toast.makeText(
+                    this,
+                    if (existed) "已合并到该应用的词表，下次开屏生效" else "已保存，下次开屏生效",
+                    Toast.LENGTH_SHORT,
+                ).show()
                 renderKeywords()
             }
             .setNegativeButton("取消", null)
@@ -359,7 +418,8 @@ class RulesActivity : AppCompatActivity() {
     }
 
     /** 单条规则：匹配条件 / 动作 / 页面范围 / 换动作 / 开关 / 删除 */
-    private fun buildRuleRow(r: com.noteatoranges.skipad.db.SkipAppRule): View {        val row = LinearLayout(this).apply {
+    private fun buildRuleRow(r: com.noteatoranges.skipad.db.SkipAppRule): View {
+        val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = android.view.Gravity.CENTER_VERTICAL
             setPadding(0, dp(8), 0, dp(8))

@@ -4,8 +4,8 @@ import android.content.Context
 import android.content.SharedPreferences
 import androidx.core.content.edit
 import org.json.JSONArray
-import java.text.SimpleDateFormat
-import java.util.Date
+import java.time.LocalDateTime
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 /**
@@ -18,10 +18,26 @@ object StatsStore {
     private const val KEY_LOG = "log"
     private const val LOG_LIMIT = 50
 
-    private val timeFmt = SimpleDateFormat("MM-dd HH:mm:ss", Locale.CHINA)
+    /**
+     * 时间格式化器。
+     *
+     * 用 `DateTimeFormatter` 而不是 `SimpleDateFormat`：后者不是线程安全的，而 [logEvent]
+     * 的调用点同时来自主线程（服务连接）与 Io 线程（快照、统计入库），共用一份
+     * `SimpleDateFormat` 会出现错乱时间戳，极端情况下抛 ArrayIndexOutOfBoundsException。
+     * DateTimeFormatter 不可变，可以安全共享。
+     */
+    private val timeFmt: DateTimeFormatter =
+        DateTimeFormatter.ofPattern("MM-dd HH:mm:ss", Locale.CHINA)
 
+    /**
+     * 记一条保活流水。
+     *
+     * **必须串行**：这里是「读 JSON 数组 → 插头部 → 写回」的复合操作，两条线程交错
+     * 会把刚写进去的那行覆盖掉（写放大成丢行）。
+     */
+    @Synchronized
     fun logEvent(context: Context, message: String) {
-        pushLog(prefs(context), timeFmt.format(Date()) + " " + message)
+        pushLog(prefs(context), LocalDateTime.now().format(timeFmt) + " " + message)
     }
 
     fun recentLog(context: Context): List<String> {

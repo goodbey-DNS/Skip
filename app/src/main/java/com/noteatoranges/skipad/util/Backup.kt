@@ -34,6 +34,18 @@ object Backup {
     /** 改名前的备份标识。只用于读取，新备份一律写 [APP_NAME]。 */
     private val LEGACY_APP_NAMES = setOf("SkipAd")
 
+    /**
+     * 恢复时的四道上限。
+     *
+     * zip 不是可信输入：用户可能从任何地方拿到一个包里带 `rules.json` 的文件。
+     * `readBytes()` 没有上限，一个声明 4GB 解压体积的条目就能直接 OOM；
+     * 几万个小文件也能把内部存储塞满。正常备份单条都在几十 KB 量级。
+     */
+    private const val MAX_ENTRY_BYTES = 8 * 1024 * 1024
+    private const val MAX_TOTAL_BYTES = 64L * 1024 * 1024
+    private const val MAX_ENTRIES = 5000
+    private const val MAX_SNAPSHOT_DIRS = 200
+
     /** 导出的 zip 落在外部私有目录 backup/ 下，返回 null 表示失败 */
     fun export(context: Context): File? = try {
         val root = context.getExternalFilesDir(null) ?: context.filesDir
@@ -129,12 +141,22 @@ object Backup {
         var manifestApp = ""
         var manifestVersion = ""
 
+        var entryCount = 0
+        var totalBytes = 0L
+
         ZipInputStream(input.buffered()).use { zis ->
             var e: ZipEntry? = zis.nextEntry
             while (e != null) {
+                if (++entryCount > MAX_ENTRIES) {
+                    throw IllegalStateException("备份条目过多（>$MAX_ENTRIES）")
+                }
                 val name = e.name
                 if (!e.isDirectory) {
-                    val bytes = zis.readBytes()
+                    val bytes = zis.readCapped(MAX_ENTRY_BYTES)
+                    totalBytes += bytes.size
+                    if (totalBytes > MAX_TOTAL_BYTES) {
+                        throw IllegalStateException("备份解压后过大（>${MAX_TOTAL_BYTES / 1024 / 1024}MB）")
+                    }
                     when {
                         name == "manifest.json" -> {
                             hasManifest = true
@@ -188,6 +210,9 @@ object Backup {
         val snapRoot = File(context.filesDir, "snapshots").apply { mkdirs() }
         var snapCount = 0
         val dirs = snaps.keys.map { it.substringBeforeLast('/') }.distinct()
+        if (dirs.size > MAX_SNAPSHOT_DIRS) {
+            throw IllegalStateException("备份里的快照过多（>${MAX_SNAPSHOT_DIRS}）")
+        }
         for (dir in dirs) {
             val name = dir.substringAfter("snapshots/")
             // 目录名只能是「时间戳_包名」：带分隔符或 .. 的一律丢弃。
@@ -222,5 +247,24 @@ object Backup {
         Restored(rulesCount, kwCount, snapCount, rulesSkipped, kwSkipped, rulesInvalid, kwInvalid, manifestVersion, settings)
     } catch (e: Exception) {
         null
+    }
+
+    /**
+     * 带上限读一个 zip 条目。
+     *
+     * `readBytes()` 没有上限，而 zip 是我们不能控制的外部输入：声明 4GB 解压体积的条目
+     * （zip 炸弹）会让 OOM 直接把进程带走。这里读到超过上限就抛，由调用方的 catch 变成
+     * 「恢复失败」，代价是拒掉一个异常备份，而不是让应用崩掉。
+     */
+    private fun ZipInputStream.readCapped(limit: Int): ByteArray {
+        val out = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(8 * 1024)
+        while (true) {
+            val n = read(buf)
+            if (n < 0) break
+            if (out.size() + n > limit) throw IllegalStateException("zip 条目过大（>$limit B）")
+            out.write(buf, 0, n)
+        }
+        return out.toByteArray()
     }
 }

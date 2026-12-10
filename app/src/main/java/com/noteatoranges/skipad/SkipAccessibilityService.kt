@@ -41,6 +41,7 @@ import com.noteatoranges.skipad.util.EnginePrefs
 import com.noteatoranges.skipad.util.Io
 import java.io.File
 import java.util.concurrent.Executor
+import java.util.UUID
 
 /**
  * 核心无障碍服务：窗口事件 → **只按用户规则**匹配 → 模拟点击。
@@ -326,9 +327,22 @@ class SkipAccessibilityService : AccessibilityService() {
 
     private val mainExecutor = Executor { mainHandler.post(it) }
 
+    /**
+     * 抓快照的广播 action：**每次服务启动随机生成**。
+     *
+     * 这个接收器必须是 EXPORTED（通知栏的 PendingIntent 由系统代发，发送方不是本应用 uid，
+     * NOT_EXPORTED 会被直接丢弃），而动态注册的接收器没有 `android:permission` 可挂。
+     * 固定 action 的后果是：任何第三方 App 只要 sendBroadcast 这个字符串，就能让本应用
+     * 反复截屏 + 抓控件树 + 落盘（0.17.86 及以前就是这个状态）。
+     *
+     * 换成运行时随机后缀后，外部既猜不到、也重放不了上一次的值（服务重启即换新）。
+     * 代价：旧通知里的按钮在服务重启后失效——所以 onDestroy 里要撤掉那条常驻通知。
+     */
+    private val snapshotAction: String = "$ACTION_TAKE_SNAPSHOT.${UUID.randomUUID()}"
+
     private val snapshotReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            if (intent.action != ACTION_TAKE_SNAPSHOT) return
+            if (intent.action != snapshotAction) return
             // 广播接收器里抛出的异常没有上层接盘，直接带走整个进程 ——
             // 而进程一死，无障碍服务跟着掉线，用户看到的就是「跳着跳着不跳了」。
             // 抓快照要读截图、要跨进程遍历节点，都是可能抛的地方，必须兜住
@@ -361,6 +375,8 @@ class SkipAccessibilityService : AccessibilityService() {
         KeepAlive.scheduleJob(this)
         StatsStore.logEvent(this, getString(R.string.ka_log_connected))
         KeepAlive.markConnected(this)
+        // 能连上就说明用户此刻是「开着」的：清掉手动关闭标记，之后的崩溃仍可自动复活
+        KeepAlive.clearManualOff(this)
         postWorkNotification()
         inst = this
         // 服务重启后（换包、重新绑定）先补一次前台包名，不然要等到下一次切页事件才有值。
@@ -388,7 +404,7 @@ class SkipAccessibilityService : AccessibilityService() {
             // 后者在 Android 13 以下不认 RECEIVER_EXPORTED，虽然会被忽略、功能不受影响，
             // 但 Lint 会按 API 33 的常量表校验，判成 WrongConstant。
             ContextCompat.registerReceiver(
-                this, snapshotReceiver, IntentFilter(ACTION_TAKE_SNAPSHOT),
+                this, snapshotReceiver, IntentFilter(snapshotAction),
                 ContextCompat.RECEIVER_EXPORTED,
             )
             snapshotRegistered = true
@@ -416,7 +432,21 @@ class SkipAccessibilityService : AccessibilityService() {
         val appContext = applicationContext
         Thread {
             SystemClock.sleep(UNBIND_RECOVER_DELAY_MS)
-            KeepAlive.checkAndRecover(appContext)
+            // 延迟之后再看一次设置，区分三种「解绑」：
+            //   包刚更新过 → 覆盖安装也会清掉设置，那不是用户的意愿，交给原逻辑恢复；
+            //   设置里已经没有本服务 → 用户刚在系统设置里关掉的，按他的意愿不再复活；
+            //   设置里还开着 → 系统把我们摘了（崩溃 / 重绑），按原逻辑尝试恢复。
+            // 必须在延迟后读：解绑瞬间设置可能还没写完，早读会把「用户手动关」误判成「系统摘了」。
+            val justUpdated = runCatching {
+                val pi = appContext.packageManager.getPackageInfo(appContext.packageName, 0)
+                System.currentTimeMillis() - pi.lastUpdateTime < UPDATE_GRACE_MS
+            }.getOrDefault(false)
+            if (!justUpdated && !KeepAlive.isEnabledInSettings(appContext)) {
+                KeepAlive.markManualOff(appContext)
+                StatsStore.logEvent(appContext, appContext.getString(R.string.ka_log_manual_off))
+            } else {
+                KeepAlive.checkAndRecover(appContext)
+            }
         }.start()
         return super.onUnbind(intent)
     }
@@ -433,6 +463,11 @@ class SkipAccessibilityService : AccessibilityService() {
             runCatching { unregisterReceiver(snapshotReceiver) }
             snapshotRegistered = false
         }
+        // 常驻通知必须一起撤：服务都没了，点「抓取」不可能有反应。
+        // 而且 snapshotAction 是每次启动随机生成的，旧通知里的按钮本来就已失效。
+        runCatching {
+            androidx.core.app.NotificationManagerCompat.from(this).cancel(SNAP_NOTIF_ID)
+        }
     }
 
     /** 悬浮钮点击：隐藏圆钮 → 广播抓取（服务同应用接收）→ 弹回 */
@@ -448,7 +483,7 @@ class SkipAccessibilityService : AccessibilityService() {
         // 250ms 在部分 ROM 上不够：圆钮移除后焦点/窗口列表还在变，取到的树是空的
         mainHandler.postDelayed({
             try {
-                sendBroadcast(Intent(ACTION_TAKE_SNAPSHOT).setPackage(packageName))
+                sendBroadcast(Intent(snapshotAction).setPackage(packageName))
             } catch (t: Throwable) {
                 traceW("snapshot-broadcast-fail", t)
             }
@@ -942,42 +977,11 @@ class SkipAccessibilityService : AccessibilityService() {
             if (hotScanCount >= HOT_MAX_SCANS) return false
             hotScanCount++
         }
-        // 刷新用户规则扫描器（规则版本 / 包名 / 页面任一变化就重建）
-        val ver = RuleStore.version(this)
-        val act = lastActivityClass[pkg].orEmpty()
-        val key = "$ver|$pkg|$act"
-        if (key != userScannerKey) {
-            userScannerKey = key
-            val nodeRules = RuleStore.nodeRulesAsScannerRules(this, pkg, act)
-            userScanner = if (nodeRules.isEmpty()) null else NodeScanner(nodeRules, factsCache).also {
-                it.verbose = Log.isLoggable(TAG, Log.VERBOSE)
-            }
-            userScannerPkg = pkg
-        }
 
-        // 结构路径规则最精确（用户从快照里点选的那个控件本身），先试一次；
-        // 命中就不必再全树扫描。页面/冷却/次数闸在 tryPathRule 内部按规则判断
-        if (tryPathRule(root, pkg, act, now)) return true
-
-        // 开屏窗口内：用户规则优先，没命中再走词表（内置默认词 + 手输命中/排除词）；
-        // 窗口外：只认用户规则，两样都没有就一条都不扫
-        val userSc = userScanner?.takeIf { userScannerPkg == pkg }
-        val kwSc = if (splash) keywordScannerFor(pkg) else null
-        // 开屏窗口内即使两个扫描器都为空也要往下走：还有右上角启发式这一条
-        if (userSc == null && kwSc == null && !splash) {
-            // 0.17.50：热窗口开着、却因为「这个包没有规则、也不在开屏窗口」而放过时留一行。
-            // 0.17.48 之前的系统广告容器漏跳就是这个形态：hot-open 打的是宿主，
-            // 真正承载广告的却是另一个包名，它没规则也不在开屏窗口 → 静默放过，
-            // 日志只剩 `scans=0`。记下包名，一眼就能看出「热窗口里混进了谁」。
-            if (isHot(now)) traceMiss(pkg, "reject=no-rule-in-hot")
-            return false
-        }
-
-        // 屏宽高必须用整屏尺寸（含状态栏/导航栏），不能用 displayMetrics：
-        // 节点 rect 是屏幕坐标，而 displayMetrics 给的是应用可用区（少一条导航栏，
-        // 1220×2453 vs 整屏 1220×2712）。基准混着用会把「中央区」的下边界抬高 10%，
-        // 右上角判定的 22% 也同步缩紧；用户规则的 zone 又是按整屏比例存的（见 zoneOf）。
-        val (w, h) = realScreenPx()
+        // —— 两道「别再动手」的闸，必须排在**所有**通道之前 ——
+        // 以前它们排在结构路径规则之后，路径规则等于绕过了这两道闸：
+        // 刚点错一次的页面上，路径规则下一帧还能再点；4 秒冷却对它也不生效。
+        // 顺序错了不会报错，只会在日志里表现为「静默/冷却期间仍有 path-rule」。
 
         // 同 App 冷却：刚点过的包在冷却期内不再重复匹配。
         // 原来比的是 winKey（含 event.className），而内容变化事件的 className 常是
@@ -1000,6 +1004,44 @@ class SkipAccessibilityService : AccessibilityService() {
             }
             return false
         }
+
+        // 刷新用户规则扫描器（规则版本 / 包名 / 页面任一变化就重建）
+        val ver = RuleStore.version(this)
+        val act = lastActivityClass[pkg].orEmpty()
+        val key = "$ver|$pkg|$act"
+        if (key != userScannerKey) {
+            userScannerKey = key
+            val nodeRules = RuleStore.nodeRulesAsScannerRules(this, pkg, act)
+            userScanner = if (nodeRules.isEmpty()) null else NodeScanner(nodeRules, factsCache).also {
+                it.verbose = Log.isLoggable(TAG, Log.VERBOSE)
+            }
+            userScannerPkg = pkg
+        }
+
+        // 结构路径规则最精确（用户从快照里点选的那个控件本身），先试一次；
+        // 命中就不必再全树扫描。全局的两道闸（同 App 冷却、误点页静默）已在上面过完，
+        // 这里只判规则自己的冷却与次数上限（在 tryPathRule 内部）
+        if (tryPathRule(root, pkg, act, now)) return true
+
+        // 开屏窗口内：用户规则优先，没命中再走词表（内置默认词 + 手输命中/排除词）；
+        // 窗口外：只认用户规则，两样都没有就一条都不扫
+        val userSc = userScanner?.takeIf { userScannerPkg == pkg }
+        val kwSc = if (splash) keywordScannerFor(pkg) else null
+        // 开屏窗口内即使两个扫描器都为空也要往下走：还要扫同包的其它窗口
+        if (userSc == null && kwSc == null && !splash) {
+            // 0.17.50：热窗口开着、却因为「这个包没有规则、也不在开屏窗口」而放过时留一行。
+            // 0.17.48 之前的系统广告容器漏跳就是这个形态：hot-open 打的是宿主，
+            // 真正承载广告的却是另一个包名，它没规则也不在开屏窗口 → 静默放过，
+            // 日志只剩 `scans=0`。记下包名，一眼就能看出「热窗口里混进了谁」。
+            if (isHot(now)) traceMiss(pkg, "reject=no-rule-in-hot")
+            return false
+        }
+
+        // 屏宽高必须用整屏尺寸（含状态栏/导航栏），不能用 displayMetrics：
+        // 节点 rect 是屏幕坐标，而 displayMetrics 给的是应用可用区（少一条导航栏，
+        // 1220×2453 vs 整屏 1220×2712）。基准混着用会把「中央区」的下边界抬高 10%，
+        // 右上角判定的 22% 也同步缩紧；用户规则的 zone 又是按整屏比例存的（见 zoneOf）。
+        val (w, h) = realScreenPx()
 
         val t0 = SystemClock.elapsedRealtime()
         // 命中可能来自主窗口，也可能来自同包的另一个窗口（广告 SDK 独立窗口）。
@@ -1213,12 +1255,28 @@ class SkipAccessibilityService : AccessibilityService() {
         // 但现在还不够证据做过硬闸（微博冷启动和主页同为 MainTabActivity，一刀切会误杀），
         // 所以先只记录，等真机日志攒够再定阈值
         traceV("hot-open $pkg act=${lastActivityClass[pkg].orEmpty().substringAfterLast('.')}")
+
+        // 「指定 App 下次开屏自动抓一张」（0.17.87 真机结论：开屏只有 3~5 秒，
+        // 下拉通知栏 → 更多通知 → 抓取 三步来不及）。所以把抓取时机提前到开屏窗口打开后
+        // 650ms：这时广告已经渲染出来，而用户不需要做任何操作。
+        //
+        // 只在「这一轮没命中」时抓：命中了说明引擎已经处理掉，用户不需要快照；
+        // 标记留到下一次冷启动（takePendingCapture 才消费），不会白白用掉一次机会。
+        if (EnginePrefs.hasPendingCapture(this, pkg)) {
+            mainHandler.postDelayed({
+                if (hotPkg == pkg && hotHitCount == 0 && EnginePrefs.takePendingCapture(this, pkg)) {
+                    lastFgPkg = pkg
+                    traceI("auto-capture $pkg")
+                    takeSnapshot()
+                    bubbleToast(getString(R.string.snap_auto_taken))
+                }
+            }, AUTO_CAPTURE_DELAY_MS)
+        }
     }
 
     /** 退出热窗口：还原事件合并窗口，停掉主动扫描 */
     private fun exitHotWindow(now: Long) {
-        if (hotPkg == null) return
-        val pkg = hotPkg!!
+        val pkg = hotPkg ?: return
         hotPkg = null
         hotUntil = 0L
         hotOpenedAt = 0L
@@ -1735,7 +1793,8 @@ class SkipAccessibilityService : AccessibilityService() {
         return false
     }
 
-    private fun hasAdPrefix(vid: String): Boolean {        val v = vid.lowercase(java.util.Locale.ROOT)
+    private fun hasAdPrefix(vid: String): Boolean {
+        val v = vid.lowercase(java.util.Locale.ROOT)
         return BuiltinRules.AD_EVIDENCE_PREFIXES.any { v.contains(it) }
     }
 
@@ -1775,7 +1834,7 @@ class SkipAccessibilityService : AccessibilityService() {
         // 系统不允许应用强制展开 action，这是唯一能做到「收起状态可点」的路径。
         val capture = android.app.PendingIntent.getBroadcast(
             this, 0,
-            Intent(ACTION_TAKE_SNAPSHOT).setPackage(packageName),
+            Intent(snapshotAction).setPackage(packageName),
             android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE,
         )
         val open = android.app.PendingIntent.getActivity(
@@ -1825,6 +1884,9 @@ class SkipAccessibilityService : AccessibilityService() {
             }
             nm.notify(SNAP_NOTIF_ID, n)
         } catch (e: SecurityException) {
+            // POST_NOTIFICATIONS 被拒/被撤时 notify 会抛。这里只能降级：没有通知就等于没有
+            // 通知栏抓取入口，得留一行痕，否则用户只会看到「设置里开着但没有按钮」
+            traceW("notif-fail", e)
         }
     }
 
@@ -1940,8 +2002,12 @@ class SkipAccessibilityService : AccessibilityService() {
                     val shotW = if (srcW > 0) srcW else resources.displayMetrics.widthPixels
                     val shotH = if (srcH > 0) srcH else resources.displayMetrics.heightPixels
                     Io.run("snapshot-save") {
-                        SnapshotStore.save(appCtx, pkg, act, emptyList(), bitmap, shotW, shotH)
-                        bitmap.recycle()
+                        try {
+                            SnapshotStore.save(appCtx, pkg, act, emptyList(), bitmap, shotW, shotH)
+                        } finally {
+                            // 全屏位图十几 MB：存盘抛异常也必须回收，不能指望 GC 及时接盘
+                            bitmap.recycle()
+                        }
                         StatsStore.logEvent(appCtx, "快照（仅截图）：$pkg")
                     }
                     Toast.makeText(appCtx, R.string.snap_shot_only, Toast.LENGTH_LONG).show()
@@ -2080,12 +2146,15 @@ class SkipAccessibilityService : AccessibilityService() {
                         val shotW = if (srcW > 0) srcW else w
                         val shotH = if (srcH > 0) srcH else h
                         Io.run("snapshot-save") {
-                            val dir = SnapshotStore.save(appCtx, pkg, act, nodes, bitmap, shotW, shotH)
-                            // 全屏图 1220×2712 一张 13MB，compress 完就没人用了，
-                            // 不主动回收会一直压在 native heap，抓几次就积几十 MB
-                            bitmap?.recycle()
+                            try {
+                                val dir = SnapshotStore.save(appCtx, pkg, act, nodes, bitmap, shotW, shotH)
+                                traceD("snapshot saved ${dir.path} nodes=$nodeCount ${shotW}x$shotH")
+                            } finally {
+                                // 全屏图 1220×2712 一张 13MB，compress 完就没人用了，
+                                // 不主动回收会一直压在 native heap；存盘抛异常时更要收
+                                bitmap?.recycle()
+                            }
                             StatsStore.logEvent(appCtx, "快照已保存：$pkg（$nodeCount 节点）")
-                            traceD("snapshot saved ${dir.path} nodes=$nodeCount ${shotW}x$shotH")
                         }
                         Toast.makeText(appCtx, R.string.snap_saved, Toast.LENGTH_SHORT).show()
                     }
@@ -2326,6 +2395,23 @@ class SkipAccessibilityService : AccessibilityService() {
         const val SNAPSHOT_MAX_WINDOWS = 3
 
         const val UNBIND_RECOVER_DELAY_MS = 1500L
+
+        /**
+         * 「指定 App 自动抓一张」的触发延迟。
+         * 开屏窗口打开后 650ms：再早广告还没渲染出来，再晚引擎可能已经点掉了。
+         */
+        const val AUTO_CAPTURE_DELAY_MS = 650L
+
+        /**
+         * 「刚更新过」的判定窗口。
+         *
+         * 覆盖安装会让系统清掉无障碍设置并解绑服务，形态与「用户手动关闭」一模一样。
+         * 靠 lastUpdateTime 排除：2 分钟内更新过就按升级处理，不记手动关闭，
+         * 否则每次升级都会把自动复活永久关掉。反过来，用户装完 2 分钟内就手动关掉，
+         * 会被当成升级放过一次（最多复活一次，再关就记住了），这个代价可以接受。
+         */
+        const val UPDATE_GRACE_MS = 120_000L
+
         const val VERIFY_DELAY_MS = 800L
         const val MAX_RETRY = 2
 
@@ -2462,6 +2548,10 @@ class SkipAccessibilityService : AccessibilityService() {
         // 下拉里看不到；DEFAULT 才能保证折叠状态直接显示「抓取」按钮
         const val SNAP_CHANNEL = "snapshot_v5"
         const val SNAP_NOTIF_ID = 2001
+        /**
+         * 抓快照广播 action 的**前缀**。实际注册用的是实例字段 [snapshotAction]（前缀 + 随机后缀），
+         * 固定值只作为命名空间，不再用于收发。
+         */
         const val ACTION_TAKE_SNAPSHOT = "com.noteatoranges.skipad.TAKE_SNAPSHOT"
 
         /** 系统界面窗口：抓快照时要跳过 */

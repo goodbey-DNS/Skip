@@ -2,6 +2,7 @@ package com.noteatoranges.skipad.core
 
 import android.graphics.Rect
 import android.graphics.RectF
+import android.os.SystemClock
 import android.view.accessibility.AccessibilityNodeInfo
 import java.util.Locale
 
@@ -82,7 +83,9 @@ class NodeScanner(
         screenH: Int,
     ): Pair<AccessibilityNodeInfo, SkipRule>? {
         if (screenW <= 0 || screenH <= 0) return null
-        val deadline = System.currentTimeMillis() + TRAVERSE_TIMEOUT_MS
+        // 用**单调时钟**而不是 System.currentTimeMillis()：后者会被校时/手动改时间改动，
+        // 往回跳会让本次扫描提前中止（漏跳），往前跳会让超时永不触发（主线程长时间遍历）
+        val deadline = SystemClock.elapsedRealtime() + TRAVERSE_TIMEOUT_MS
 
         val queue = ArrayDeque<AccessibilityNodeInfo>()
         queue.add(root)
@@ -91,7 +94,7 @@ class NodeScanner(
         var reject: String? = null
 
         while (queue.isNotEmpty()) {
-            if (visited++ > MAX_NODES || System.currentTimeMillis() > deadline) {
+            if (visited++ > MAX_NODES || SystemClock.elapsedRealtime() > deadline) {
                 lastDebug = if (verbose) {
                     "ABORT nodes=$visited texts=${samples.joinToString("|").take(180)}"
                 } else {
@@ -128,7 +131,9 @@ class NodeScanner(
                 }
                 if (negative) {
                     reject = "「${(text ?: vid)?.take(12)}」疑似教程/引导"
-                } else if (tooLong && text != null) {
+                } else if (tooLong) {
+                    // tooLong 的初始化里已经含 `text != null`，K2 会把这条信息带进分支，
+                    // 所以这里不必再判一次（再判编译器会报「Condition is always true」）
                     // 文本长度闸对 viewId 命中同样生效：长文本控件（正文里提到关键字）
                     // 不该被点。无文本的 viewId 命中仍放行，那是按钮本体只有 id 的形态
                     reject = "「${text.take(12)}」文本超长(${text.length}>$limit)"
@@ -278,9 +283,9 @@ class NodeScanner(
         val lower = text?.lowercase(Locale.ROOT)
         val norm = lower?.let { normalizeForMatch(it) }
         for (c in compiled) {
-            if (text != null) {
+            if (text != null && lower != null) {
                 if (c.regexes.any { it.containsMatchIn(text) }) return Match(c, 0, true)
-                c.keywords.firstOrNull { kwHit(c, lower!!, it) }
+                c.keywords.firstOrNull { kwHit(c, lower, it) }
                     ?.let { return Match(c, it.length, true) }
                 // 归一化后再试一次：「跳 过」「[跳过]」「跳·过」
                 if (norm != null && norm.isNotEmpty() && norm != lower) {
@@ -340,8 +345,10 @@ class NodeScanner(
         var cur: AccessibilityNodeInfo? = node
         var hops = 0
         while (cur != null && hops < ANCESTOR_HOPS) {
-            if (runCatching { cur!!.isClickable }.getOrDefault(false)) return cur
-            cur = runCatching { cur!!.parent }.getOrNull()
+            // 取一次局部引用：cur 是 var，直接用 cur.xxx 在 lambda 里过不了智能转换
+            val n: AccessibilityNodeInfo = cur
+            if (runCatching { n.isClickable }.getOrDefault(false)) return n
+            cur = runCatching { n.parent }.getOrNull()
             hops++
         }
         return null

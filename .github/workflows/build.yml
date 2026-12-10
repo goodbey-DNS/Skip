@@ -27,6 +27,43 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
+      # 0.17.82 那次提交把 build.gradle 的换行吞了：minifyEnabled / disable += / warningsAsErrors
+      # 三行被并进上一行注释，配置静默失效了两个多月才被发现（同一次还把 core-ktx 直接依赖吞了）。
+      # 这里把它变成显性红叉：编码必须合法，关键配置必须独立成行。
+      - name: Guard build.gradle encoding and key flags
+        run: |
+          python3 - <<'PY'
+          import sys
+
+          p = 'app/build.gradle'
+          raw = open(p, 'rb').read()
+          try:
+              src = raw.decode('utf-8')
+          except UnicodeDecodeError as e:
+              sys.exit('::error file=%s::不是合法 UTF-8（%s）' % (p, e))
+
+          # 典型的「UTF-8 字节被当 GBK 解码」乱码字符，以及替换符
+          bad_chars = ['\u7edb', '\u948b', '\u9428', '\u9286', '\ufffd']
+          hits = [c for c in bad_chars if c in src]
+          if hits:
+              sys.exit('::error file=%s::检测到乱码字符 %r，文件被非 UTF-8 工具改写过' % (p, hits))
+
+          lines = [l.rstrip('\r') for l in src.splitlines()]
+          required = {
+              'release.minifyEnabled': '            minifyEnabled false',
+              'lint.disable': "        disable += ['OldTargetApi', 'GradleDependency', 'ObsoleteSdkInt']",
+              'lint.warningsAsErrors': '        warningsAsErrors = true',
+          }
+          for name in sorted(required):
+              if required[name] not in lines:
+                  sys.exit('::error file=%s::%s 缺失或未独立成行（历史事故：换行被吞进上一行注释）' % (p, name))
+
+          if not any(l.startswith("    implementation 'androidx.core:core-ktx:") for l in lines):
+              sys.exit('::error file=%s::core-ktx 直接依赖缺失（同一次编码损坏曾把它吞掉）' % p)
+
+          print('OK: build.gradle 编码合法，minifyEnabled / lint.disable / warningsAsErrors / core-ktx 均在位')
+          PY
+
       - name: Set up JDK 21
         uses: actions/setup-java@v6
         with:
@@ -47,16 +84,18 @@ jobs:
             "$SDKM" "platforms;android-36" "build-tools;36.0.0"
           fi
 
-      # runner 在海外：把国内镜像换成官方源，避免 130MB 发行包拉取超时
+      # 只改 Gradle 发行包的下载源（纯下载，不影响依赖解析）。
+      # 依赖仓库不再在这里改：settings.gradle 用 CI 环境变量关镜像，CI 与本地用的是同一份配置。
       - name: Use official Gradle distribution
         run: |
           sed -i 's#https://mirrors.cloud.tencent.com/gradle#https://services.gradle.org/distributions#' gradle/wrapper/gradle-wrapper.properties
           grep distributionUrl gradle/wrapper/gradle-wrapper.properties
 
-      - name: Prefer official Maven repos
+      # settings.gradle 靠 CI 环境变量关镜像：这里确认变量真的在，否则会退回去用阿里云镜像
+      - name: Check mirror switch
         run: |
-          sed -i '/maven.aliyun.com/d' settings.gradle
-          cat settings.gradle
+          test "${CI}" = "true" || { echo "::warning::CI 变量不是 true，settings.gradle 会走国内镜像"; }
+          echo "CI=${CI}"
 
       - name: Restore signing keystore
         env:

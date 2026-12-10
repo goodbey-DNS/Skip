@@ -8,6 +8,7 @@ import com.noteatoranges.skipad.core.SkipRule
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.util.UUID
 import androidx.core.content.edit
 
 /**
@@ -223,6 +224,19 @@ object RuleStore {
         return parsed.toMutableList()
     }
 
+    /**
+     * 整份规则落盘。
+     *
+     * **必须加锁**：调用方来自两个线程——界面（主线程，切开关/换动作/删规则）与服务侧记账
+     * （`flushHits`），备份恢复还会从 Io 线程直接进来（`importFrom`）。以前这里没有锁，
+     * 加上固定的 `rules.json.tmp` 文件名和「改名失败就 f.delete()」的回退，最坏的交错是：
+     * 线程 A 已把 tmp 改名成正式文件，线程 B 的 renameTo 失败 → 删掉刚写好的正式文件，
+     * 而它自己的 tmp 也没了 → **rules.json 整个消失**，界面「规则全没了」且不可恢复。
+     *
+     * 现在：同一把锁（`flushHits` 也是 `@Synchronized`，重入安全）、tmp 名带随机后缀、
+     * 回退改成「覆盖写」而不是先删原文件。
+     */
+    @Synchronized
     fun write(context: Context, rules: List<SkipAppRule>, bump: Boolean = true) {
         val arr = JSONArray()
         rules.forEach { r ->
@@ -266,12 +280,14 @@ object RuleStore {
         }
         // 原子写：先落临时文件再改名。直接 writeText 若中途被杀，会留下半截 JSON，
         // 那份文件连「合法数组」都不是，等于规则全丢且无从恢复。
+        // tmp 名必须唯一：固定名字在两个线程同时写时会被互相截断。
         val f = file(context)
-        val tmp = File(f.parentFile, "$FILE.tmp")
+        val tmp = File(f.parentFile, "$FILE.${UUID.randomUUID()}.tmp")
         tmp.writeText(arr.toString())
         if (!tmp.renameTo(f)) {
-            f.delete()
-            tmp.renameTo(f)
+            // 回退绝不先删原文件：删了又没改成名，等于把用户数据清空
+            runCatching { tmp.copyTo(f, overwrite = true) }
+            tmp.delete()
         }
         if (bump) bumpVersion(context)
     }

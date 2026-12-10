@@ -1,18 +1,33 @@
-// 镜像优先（国内直连 mavenCentral 过慢，2026-10-23 实测）：阿里云镜像在前，官方源兜底
+// 仓库顺序：国内默认走阿里云镜像（2026-10-23 实测，直连 mavenCentral 过慢），官方源兜底。
+//
+// CI 的 runner 在海外，镜像反而慢、偶尔还缺版本，所以用环境变量关掉：
+//   CI=true ./gradlew ...      （GitHub Actions 默认就带 CI=true）
+//
+// 以前是 CI 用 sed 删掉镜像行再构建，等于每次 CI 的依赖配置都和仓库里的不一样，
+// 出问题没法用「本地能过」复现。现在开关写在配置里，仓库就是唯一真相。
+//
+// 注意：变量必须在各自 block 内声明——Gradle 要求 pluginManagement {} 是 settings 文件里
+// 第一个出现的语句，在它前面写 def 会直接报错。
 pluginManagement {
+    def useMirror = System.getenv('CI') != 'true'
     repositories {
-        maven { url 'https://maven.aliyun.com/repository/google' }
-        maven { url 'https://maven.aliyun.com/repository/public' }
+        if (useMirror) {
+            maven { url 'https://maven.aliyun.com/repository/google' }
+            maven { url 'https://maven.aliyun.com/repository/public' }
+        }
         google()
         mavenCentral()
         gradlePluginPortal()
     }
 }
 dependencyResolutionManagement {
+    def useMirror = System.getenv('CI') != 'true'
     repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
     repositories {
-        maven { url 'https://maven.aliyun.com/repository/google' }
-        maven { url 'https://maven.aliyun.com/repository/public' }
+        if (useMirror) {
+            maven { url 'https://maven.aliyun.com/repository/google' }
+            maven { url 'https://maven.aliyun.com/repository/public' }
+        }
         google()
         mavenCentral()
     }

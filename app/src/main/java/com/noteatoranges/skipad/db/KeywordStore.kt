@@ -110,6 +110,14 @@ object KeywordStore {
         }
     }
 
+    /**
+     * 整份词表落盘。
+     *
+     * 和 RuleStore.write 同一类问题：备份恢复从 Io 线程进来，界面改动在主线程，
+     * 固定 tmp 名 + 「改名失败先删原文件」的交错会把 keywords.json 清空。这里同样加锁、
+     * 随机 tmp、回退改为覆盖写。
+     */
+    @Synchronized
     private fun write(context: Context, rules: List<KeywordRule>) {
         val arr = JSONArray()
         rules.forEach { r ->
@@ -125,11 +133,11 @@ object KeywordStore {
         }
         // 原子写：同 RuleStore.write，避免半截文件把整份词表读废
         val f = file(context)
-        val tmp = File(f.parentFile, "$FILE.tmp")
+        val tmp = File(f.parentFile, "$FILE.${java.util.UUID.randomUUID()}.tmp")
         tmp.writeText(arr.toString())
         if (!tmp.renameTo(f)) {
-            f.delete()
-            tmp.renameTo(f)
+            runCatching { tmp.copyTo(f, overwrite = true) }
+            tmp.delete()
         }
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val v = prefs.getInt("v", 0) + 1
@@ -141,11 +149,29 @@ object KeywordStore {
 
     fun all(context: Context): List<KeywordRule> = read(context).sortedByDescending { it.createdAt }
 
-    /** 同 App 同方向只保留一条：重复条目没有意义 */
+    /**
+     * 保存一份词表。
+     *
+     * 数据模型是「一个 App 一份」，所以同一 App 再次保存时**合并**而不是替换：
+     * 以前是 `removeAll { it.app == rule.app }`，用户分两次给同一个 App 加词，
+     * 第一次的词会静默消失，界面上却只提示「已保存」。
+     *
+     * 合并规则：命中词 / 排除词各自取并集（去重、按 [KeywordRule.MAX_WORDS] 截断），
+     * 启用状态保留用户原来的选择——用户关掉这份词表是明确表态，加几个词不该把它重新打开。
+     */
     fun add(context: Context, rule: KeywordRule) {
         val rules = read(context).toMutableList()
-        rules.removeAll { it.app == rule.app }
-        rules.add(rule)
+        val at = rules.indexOfFirst { it.app == rule.app }
+        if (at >= 0) {
+            val old = rules[at]
+            rules[at] = old.copy(
+                appLabel = rule.appLabel.ifEmpty { old.appLabel },
+                hits = (old.hits + rule.hits).distinct().take(KeywordRule.MAX_WORDS),
+                excludes = (old.excludes + rule.excludes).distinct().take(KeywordRule.MAX_WORDS),
+            )
+        } else {
+            rules.add(rule)
+        }
         write(context, rules)
     }
 

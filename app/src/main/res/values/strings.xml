@@ -57,6 +57,11 @@
     <string name="section_nodes">全部节点（可点击的排前）</string>
     <string name="bubble_switch_title">抓取悬浮窗</string>
     <string name="bubble_switch_sub">开启后屏幕常驻小圆钮，广告出现时点一下即抓取，不用下拉通知栏；圆钮可拖动</string>
+    <string name="auto_capture_title">抓不到的开屏，让它下次自动抓一张</string>
+    <string name="auto_capture_sub">开屏只有 3~5 秒，等下拉通知栏再点「抓取」早没了。在这里指定 App 后，它下次冷启动时引擎会在开屏页自己存一份快照（只抓一次、只在你指定的 App 上抓），你之后慢慢点选生成规则。</string>
+    <string name="auto_capture_pick">选择 App</string>
+    <string name="auto_capture_armed">已记下：下次打开「%1$s」时自动抓一张</string>
+    <string name="snap_auto_taken">已在开屏页自动抓了一张，去「跳过规则与快照」里看看</string>
     <string name="snapshot_hint">点选下方任一节点生成跳过规则；可点击的节点排在最前。生成后规则立即生效，下次同款广告自动跳过。</string>
     <string name="snap_saved">快照已保存</string>
     <string name="snap_shot_failed">快照失败：系统没让截屏，稍后再试</string>
@@ -179,9 +184,11 @@
     <string name="ka_result_revived">服务已掉线 → 已静默重新开启 ✓</string>
     <string name="ka_result_notified">服务已掉线 → 未授权静默复活，已发通知提醒</string>
     <string name="ka_result_not_bound">系统设置里显示已开启，但服务实例没绑上——把无障碍开关关开一次，或稍等几秒再自检</string>
+    <string name="ka_result_manual_off">你已手动关闭无障碍服务，按你的选择不再自动打开；需要时在系统设置里打开即可</string>
+    <string name="ka_log_manual_off">保活：检测到你在系统设置里手动关闭，已停止自动复活</string>
 
     <string name="accessibility_service_label">大小姐 开屏跳过</string>
-    <string name="accessibility_service_summary">按自建规则与内置跳过词点击开屏按钮</string>
-    <string name="accessibility_service_description">大小姐 只在应用冷启动的头几秒内动作，尝试点掉开屏广告的跳过按钮。识别包括你自建的规则、内置的跳过词与广告控件命名；内置部分可在规则页关闭。不申请网络与存储权限，不上传任何数据，所有判断均在本地完成。</string>
+    <string name="accessibility_service_summary">在你指定的应用与页面范围内点击开屏「跳过」按钮</string>
+    <string name="accessibility_service_description">大小姐 读取当前界面的控件信息来定位「跳过」按钮：内置跳过词只在 App 刚切到前台的头几秒内参与；你从快照点选生成的规则与结构路径规则，只在它记录的那个应用与页面里生效。不申请网络与存储权限，不上传任何数据，所有判断与点击均在本机完成。</string>
 
 </resources>

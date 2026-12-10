@@ -1,0 +1,28 @@
+root = true
+
+# 编码事故的防线：0.17.82 那次 build.gradle 被按 GBK 重存，中文注释变乱码、
+# 换行被吞，三条配置静默失效了两个多月。编辑器按这里走，就不会再出现第二种编码。
+[*]
+charset = utf-8
+end_of_line = lf
+insert_final_newline = true
+trim_trailing_whitespace = true
+
+[*.{kt,kts}]
+indent_style = space
+indent_size = 4
+
+[*.{gradle,groovy}]
+indent_style = space
+indent_size = 4
+
+[*.{xml,yml,yaml,json}]
+indent_style = space
+indent_size = 2
+
+# Markdown 的表格/换行有语义，不裁尾空格
+[*.md]
+trim_trailing_whitespace = false
+
+[*.bat]
+end_of_line = crlf

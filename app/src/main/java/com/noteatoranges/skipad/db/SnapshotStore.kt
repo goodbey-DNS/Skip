@@ -67,7 +67,14 @@ object SnapshotStore {
             @Suppress("DEPRECATION")
             Bitmap.CompressFormat.WEBP
         }
-        screen?.compress(fmt, 90, java.io.FileOutputStream(File(dir, SCREEN_FILE)))
+        // 必须 use{} 关流：compress() 不会替你关。以前这里是裸 FileOutputStream，
+        // 每抓一份快照漏一个 fd，只能等 finalizer 回收；连抓几十份就有触顶 EMFILE 的风险，
+        // 一旦触顶，后续规则/统计/快照的写入会一起失败，而且报错分散在别的 tag，极难联想
+        if (screen != null) {
+            java.io.FileOutputStream(File(dir, SCREEN_FILE)).use { out ->
+                screen.compress(fmt, 90, out)
+            }
+        }
         val arr = JSONArray()
         nodes.forEach { n ->
             arr.put(JSONObject().apply {

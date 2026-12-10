@@ -15,3 +15,7 @@ build/
 *.log
 _slim.py
 ci-keystore.jks
+
+# 构建产物（CI 会把 APK 复制到 dist/，本地偶尔也会直接产出 apk）
+*.apk
+/dist/

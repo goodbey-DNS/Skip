@@ -82,7 +82,7 @@ object NodeGates {
             areaAllowed(selfW, selfH, screenW, screenH, maxAreaRatio)
 
     /**
-     * 祖先类名闸（[SkipRule.parentNames]）：names 为空一律放行。     *
+     * 祖先类名闸（[SkipRule.parentNames]）：names 为空一律放行。
      * 匹配用「包含」而不是全等，且忽略大小写：同一个控件在不同 ROM、不同 appcompat
      * 版本里的类名前缀会变（`android.widget.FrameLayout` / `androidx.appcompat.widget.FrameLayout`），
      * 全等会把规则判死。名字取短（`FrameLayout`），包含匹配就够。

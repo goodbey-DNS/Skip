@@ -2,6 +2,139 @@
 
 > 规矩：每轮修改必须记录（改了什么/为什么/影响面/踩坑），换电脑先读本文件再动手。
 
+## 0.17.87 - 2026-12-10 · 审查修复：构建门禁、数据安全、文档对齐（B1–B6 + M 系列）
+
+### 背景
+
+对 0.17.86 做了一次从 0 的静态审查（本机无 JDK/SDK，未编译、未跑单测）。以下六条是必须先修的，逐条记录。
+
+### B1 `build.gradle` 编码损坏：三条配置静默失效（最重要）
+
+0.17.82 那次提交（`96c2875`）把整份文件用 GBK 转了一遍：中文注释变乱码，**换行被吞**——
+`minifyEnabled false`、`disable += [...]`、`warningsAsErrors = true` 三行并进了上一行注释，
+`implementation 'androidx.core:core-ktx:1.18.0'` 同样被吞。后果：
+
+- `warningsAsErrors = true` 不生效 → CI 的 lintRelease 只拦 error，warning 全放过。本 CHANGELOG 里 0.17.82 写的「warning 也算失败」与实际不符；
+- `lint.disable` 不生效 → OldTargetApi / GradleDependency / ObsoleteSdkInt 照常报（只是没被当错）；
+- `minifyEnabled false` 落到 AGP 默认值（同为 false），当前行为不变，但显式声明没了；
+- core-ktx 直接依赖丢失，靠 appcompat 的传递依赖编译通过，版本不受控。
+
+处理：按损坏前的原文（`HEAD~5`）恢复整份文件，只保留 versionCode 158 / versionName 0.17.86 这两处后续改动；注释里写错的 `core 1.12.0→1.19.1` 按实际依赖改成 `→1.18.0`。CI 新增 `Guard build.gradle encoding and key flags`：python3 校验 UTF-8 合法、无乱码字符、四条关键配置独立成行，下次再被编辑器转码直接红叉。
+
+### B2 导出引擎日志后分享必失败
+
+`MaintenanceActivity.exportEngineLog` 把日志写到 `filesDir/engine-export/`，而 `file_paths.xml` 只声明了 `backup/`，`FileProvider.getUriForFile` 抛 `Failed to find configured root`，用户只看到「分享失败」。
+
+处理：`file_paths.xml` 增加 `<files-path name="engine_export" path="engine-export/" />`。
+
+### B3 快照保存泄漏 FileOutputStream
+
+`SnapshotStore.save` 里 `compress(fmt, 90, FileOutputStream(...))` 没有关流，每抓一份快照漏一个 fd，只能等 finalizer 回收。
+
+处理：改成 `FileOutputStream(...).use { }`；服务里两处 `bitmap.recycle()` 移进 `finally`，存盘抛异常也回收。
+
+### B4 规则/词表文件并发写可能整体丢失
+
+`RuleStore.write` 无锁、tmp 名固定、改名失败先 `f.delete()`。备份恢复（Io 线程）与界面改动/记账（主线程）交错时，最坏会把 `rules.json` 删掉且无处回填。
+
+处理：`write` 加 `@Synchronized`（与 `flushHits` 同一把锁，重入安全）、tmp 名带 UUID、回退改为「覆盖写」不删原文件；`KeywordStore.write` 同样处理。
+
+### B5 无障碍声明与实际动作范围不符
+
+`accessibility_service_description` 写的是「只在应用冷启动的头几秒内动作」，实际用户规则与结构路径规则在匹配的应用/页面上随时会点。
+
+处理：description / summary 改成真实边界——内置词限开屏窗口，自建规则限它记录的那个应用与页面。
+
+### B6 SimpleDateFormat 跨线程 + 保活日志丢行
+
+`StatsStore` 是 object，`timeFmt` 被主线程与 Io 线程共用；`pushLog` 是「读-改-写」复合操作，两线程交错会丢行。
+
+处理：换 `DateTimeFormatter` + `LocalDateTime.now()`，`logEvent` 加 `@Synchronized`。
+
+### 第二批：中优先级（M 系列）
+
+同一轮审查里剩下的问题，按「会不会咬人」排：
+
+- **M5 快照广播可被任意 App 触发**：接收器必须 `EXPORTED`（通知栏 PendingIntent 由系统代发），又没有权限可挂，固定 action 等于把「截屏 + 抓控件树 + 落盘」开放给全设备。现在 action 改成服务启动时生成的随机串（`TAKE_SNAPSHOT.<uuid>`），外部猜不到也重放不了；服务退出时同时撤掉常驻通知（M9），旧按钮不会变成死键。**副作用**：早期记在 CHANGELOG 里的 `am broadcast -a …TAKE_SNAPSHOT` 调试命令不再生效，验证接收器改用通知栏按钮或悬浮球。
+- **M6 路径规则绕过两道闸**：`tryPathRule` 原来排在「同 App 4 秒冷却」和「误点页 10 分钟静默」之前，等于刚点错的页面上路径规则下一帧还能再点。两闸前移到 `scanAndAct` 开头，三条通道一视同仁。
+- **M7 词表静默覆盖**：同一 App 再存一份词表会 `removeAll` 掉旧的，界面只提示「已保存」。改成并集合并（命中/排除各自去重、按 20 条截断），保留用户原来的启用状态；对话框与 Toast 都写清楚是「合并」。
+- **M8 词表删除无确认**：与规则、快照的删除交互不一致，补确认框。
+- **M10 遍历超时用墙钟**：`NodeScanner` 原来用 `System.currentTimeMillis()`，校时会让它提前中止或永不触发；改 `SystemClock.elapsedRealtime()`。
+- **M11 备份恢复无上限**：`readBytes()` 对 zip 条目没有上限，构造过的包能让恢复 OOM 或塞满存储。加四道限制：单条目 8MB、解压总量 64MB、条目数 5000、快照目录 200，超限整份拒绝。
+- **M12 CI 改的是仓库外的配置**：原来 CI 用 `sed` 删 `settings.gradle` 的镜像行再构建。现在 `settings.gradle` 用 `CI` 环境变量关镜像，CI 删掉那条 sed，构建配置与仓库一致（Gradle 发行包的下载源仍单独 sed，那是纯下载）。
+- **M13 手动关闭后不再复活**：以前用户关掉无障碍，15 分钟周期任务会把它写回去（授权即视为接受），本质上是在与用户对抗。现在服务 `onUnbind` 延迟 1.5s 再读一次设置，确认里面已经没有本服务，就记 `manual_off_at`；`checkAndRecover` 看到它只返回一句提示——不写回设置、也不发提醒。覆盖安装同样会清设置，靠 `lastUpdateTime` 2 分钟窗口排除，否则每次升级都会把自动复活永久关掉；用户重新打开（服务连上）即清标记，之后的崩溃仍照常复活。
+- **M3/M4 文档与许可**：README 补权限表（5 项，逐项写用途），把「零权限」改成「不申请 INTERNET/存储/位置」；许可表述改成「以 MIT 为准」，不再写与 MIT 冲突的「禁止商业用途」。
+- **M1/M2 文档漂移**：README 与 `design.md` 第 2 节原来仍在讲坐标规则、右上角启发式；改成与代码一致（L4 标「已停用 0.17.72」，补一节说明用户规则不受 4 秒窗口限制）。
+- **L 级**：`.gitignore` 补 `*.apk` / `dist/`；修三处「代码与左花括号同一行」的格式；`!!` 清理到 0；通知失败的 `catch (SecurityException)` 改成留痕；新增 `.editorconfig`（`charset=utf-8`），从编辑器层面断掉 B1 那类转码事故；**删掉 `util/GlassBar.kt`**——里面的 `GlassTabBar` 全仓库 0 引用（只出现在 0.6.x 的历史条目里），是那版被子窗口模糊实测否定的实现，后来换成 `GlassBarView` 之后原文件一直留在仓库里。
+
+### 验证
+
+静态层（改完当场跑的）：
+
+- python3 校验脚本本地实跑：修好的文件 exit 0；对 0.17.86 的损坏文件 exit 1（乱码 + 三行缺失）；
+- `file_paths.xml` / `strings.xml` / `AndroidManifest.xml` 通过 XML 解析；
+- `build.yml` 通过 PyYAML 解析（15 个 step），并把新增 step 的 `run` 抽出来用 Git bash 实跑通过；
+- 改动过的 `.kt` 括号计数配平；`settings.gradle` 的两处 `def` 都在各自 block 内（Gradle 要求 `pluginManagement` 是首个语句）。
+
+构建层（2026-12-10 本机补跑，JDK 21.0.13 + AGP 9.5.0 + compileSdk 36）：
+
+| 命令 | 结果 |
+|---|---|
+| `:app:testDebugUnitTest` | ✅ 112 个用例，0 失败 0 跳过（真正编译通过） |
+| `:app:lintRelease` | ✅ 零 issue（`warningsAsErrors = true` 真生效） |
+| `:app:assembleDebug` | ✅ `app-debug.apk` 3.94 MB |
+| `:app:assembleRelease` | ✅ `app-release-unsigned.apk` 2.95 MB（本地无密钥，未签名） |
+
+两条环境侧记录：
+
+- **工程路径含中文**（`G:\teleagent工作区\Skip`）会让 AGP 直接拒绝构建，已在 `gradle.properties` 加 `android.overridePathCheck=true` 并注明原因；CI 在 ASCII 路径下构建不受影响，代价是每次构建会多一行 experimental 警告。
+- `local.properties` 的 `sdk.dir` 必须写成 `G\:/android-sdk`（冒号要转义），否则 lint 的 `PropertyEscape` 会以 error 级杠下。
+
+### 真机验证（2026-12-10，Xiaomi 22081212C / Android 15 / HyperOS 3）
+
+用自建探针 App（`SplashProbe`：全屏黑底 + 右上角可点「跳过」+ 5s 倒计时，主页上故意再放一个「跳过」）把链路变成确定性用例：
+
+| 场景 | 结果 | 证据 |
+|---|---|---|
+| 开屏命中 → 点击 → 核验 | ✅ | 探针 18:02:54.382 显示开屏，54.539 被点（157ms），54.572 进主页；引擎 `HIT「跳过」264x132 规则=splash-common-text`(2ms) → `hot-hit` → `verified (attempts=0)` |
+| 同 App 冷却 | ✅ | `cooldown com.test.splashprobe 402ms` / `3998ms`，冷却期内事件被拦 |
+| 续窗落点 | ⚠️ 符合设计 | 点击后 56ms 开续窗，把主页上的第二个「跳过」也点了；这是 design 第 8 节第 19/21 条的行为，靠 `plain-act learn` 收敛 |
+| 高德地图（0.17.60 曾误点） | ✅ 无误点 | 28 次扫描 / `nodes=86` / `hits=0` |
+| 抖音（图片型开屏） | ✅ 不崩不乱点 | 22 次扫描 / `nodes=65` / `hits=0` |
+| 手动关闭不复活（M13） | ✅ | 清空设置 → 4s 内写 `manual_off_at`；强跑 Job 后设置仍为空；保活流水有「检测到你在系统设置里手动关闭」；重新打开后标记被清 |
+| 抓快照（原入口） | ❌ 不可用 | HyperOS 把常驻通知折进「更多通知」，悬浮球受 MIUI 悬浮窗策略限制；三步操作在 3~5 秒开屏里根本来不及 |
+| 导出引擎日志 → 分享（B2） | ✅ | 生成 55,069 B 的日志，系统分享面板 `ChooserActivity` 打开 |
+| 备份导出 → 恢复 | ✅ | 导出 2,155 B 的 zip 并弹分享面板；「恢复最近一次」对话框列出文件名，恢复后提示「规则 0 / 关键字 0 / 快照 2 份 / 设置 2 项」，恢复前自动存了后悔药 `…-215051.zip` |
+| **指定 App 自动抓（新增）** | ✅ | 探针 21:33:10.716 开窗 → 11.374 `auto-capture`（650ms）→ 11.621 `snapshot saved nodes=3 1220x2712`；它的 `tree.json` 里是 `跳过` + `5s 后进入`，证明确实抓到了开屏页 |
+
+附带确认一条已知行为：`uiautomator dump` 会解绑并重建无障碍服务（第 8 节第 26 条），保活流水里 18:04–18:11 那一串「已连接」是 dump 造成的，不是 App 在重启。
+
+### 抓取入口改造：指定 App 自动抓一张
+
+真机测试把原来的抓取入口判了死刑：开屏只有 3~5 秒，「下拉 → 更多通知 → 抓取」三步来不及，悬浮球又受 MIUI 悬浮窗限制。于是新增一条**不依赖手速**的路径：
+
+- 规则页新增「抓不到的开屏，让它下次自动抓一张」+「选择 APP」→ 写 `pending_capture` 集合；
+- `enterHotWindow` 时若该包在集合里，**开屏窗口打开后 650ms** 抓一次（更早广告没渲染，更晚可能已被引擎点掉）；
+- **只在「本轮 0 命中」时抓**并消费标记（`takePendingCapture`）：命中了说明引擎已处理，标记留到下次，不白白用掉机会；
+- 不无条件抓：每次冷启动都截图会把正常页面一起存下来，隐私与存储都不接受；
+- 验证：抖音、探针两次自动落盘，探针那张的节点文本里正好有「跳过」「5s 后进入」。
+
+遗留：真实广告跳过仍待有人值守时补测（今晚高德/抖音都没下发广告）。
+
+### 真机又抓到一个：分享面板读不到文件
+
+导出备份时系统日志里有：`Permission Denial: opening provider ... FileProvider ... not exported`。
+原因：只给 `EXTRA_STREAM` + `FLAG_GRANT_READ_URI_PERMISSION` 不够——Android 11+ 的分享面板会在
+**独立进程**里读文件做预览，只有通过 `clipData` 声明的 URI 才会被一起授权过去。
+
+处理：`share()` 里补 `clipData = ClipData.newRawUri(file.name, uri)`。重测后同样的操作再无 Permission Denial。
+这条不影响“能不能分享成功”（选中目标 App 拿得到授权），但预览缺失、且部分只读 clipData 的接收方会失败。
+
+### 还没动
+
+- 发布包不混淆（`minifyEnabled false`）。源码本来就公开，混淆只影响体积与逆向门槛，不影响任何「藏起来的东西」；代价是崩溃栈要看 mapping，与现在靠 logcat 排查的工作流冲突，所以保持关闭。真要开，见当轮讨论的结论。
+- `SkipAccessibilityService` 仍是 2500+ 行单类：拆分要牵动服务生命周期，单独评估。
+
 ## 0.17.86 - 2026-11-15 · 祖先过大时退回点自身；补 Android 13 受限设置引导
 
 ### 为什么
@@ -723,6 +856,8 @@ appcompat 1.8.0 对主题与 edge-to-edge 有行为变化，本项目是手写 `
   `snapshot saved 1220x2712`，通知栏自动收起，前台回到目标 App。
 - 用 `am broadcast -a com.noteatoranges.skipad.TAKE_SNAPSHOT -p com.noteatoranges.skipad`
   单独验证接收器本身可用，排除广播注册的问题。
+  （**2026-12-10 起这条命令失效**：action 改成带随机后缀了，见「未发布」里的 M5；
+  要单独验证接收器，改用通知栏的「抓取」按钮或抓取悬浮球。）
 
 ### 未发布
 
